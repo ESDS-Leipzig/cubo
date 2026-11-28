@@ -59,11 +59,24 @@ class TestUtils(unittest.TestCase):
         self.assertEqual(distance[2, 0], 0.0)
         self.assertAlmostEqual(distance[0, 3], np.hypot(30, 20))
 
+    def test_central_pixel_bbox_odd(self):
+        """Test that odd edge sizes are rounded up to whole pixels on the resolution grid"""
+        bbox_utm, _, utm_coords, _ = _central_pixel_bbox(
+            lat=51.3397, lon=12.3731, edge_size=25, resolution=10
+        )
+        W, S = bbox_utm["coordinates"][0][0]
+        E, N = bbox_utm["coordinates"][0][2]
+        self.assertEqual((E - W) / 10, 26)
+        self.assertEqual((N - S) / 10, 26)
+        self.assertEqual(W % 10, 0)
+        self.assertEqual(N % 10, 0)
+
     def test_parse_single_collection(self):
         """Test a single collection with a single band"""
         requests = _parse_collections("sentinel-2-l2a", PC, "B04", False)
         self.assertEqual(
-            requests, [dict(collection="sentinel-2-l2a", stac=PC, bands=["B04"])]
+            requests,
+            [dict(collection="sentinel-2-l2a", stac=PC, bands=["B04"], static=False)],
         )
 
     def test_parse_gee(self):
@@ -91,6 +104,12 @@ class TestUtils(unittest.TestCase):
             [r["bands"] for r in requests], [["B04", "B08"], None, ["probability"]]
         )
 
+        # All collections are kept without bands
+        requests = _parse_collections(
+            ["sentinel-2-l2a", "sentinel-1-rtc"], PC, None, False
+        )
+        self.assertEqual([r["bands"] for r in requests], [None, None])
+
     def test_parse_errors(self):
         """Test the validation of collections, STAC endpoints and bands"""
         collections = ["sentinel-2-l2a", "sentinel-1-rtc"]
@@ -108,6 +127,23 @@ class TestUtils(unittest.TestCase):
                 kw = dict(dict(collection=collections, stac=PC, bands=None), **kw)
                 with self.assertRaises(error):
                     _parse_collections(gee=False, **kw)
+
+    def test_parse_static(self):
+        """Test static collections as a boolean, a string or a list"""
+        collections = ["sentinel-2-l2a", "cop-dem-glo-30", "io-lulc-annual-v02"]
+
+        def static(value):
+            requests = _parse_collections(collections, PC, None, False, value)
+            return [r["static"] for r in requests]
+
+        self.assertEqual(static(False), [False, False, False])
+        self.assertEqual(static(True), [True, True, True])
+        self.assertEqual(static("cop-dem-glo-30"), [False, True, False])
+        self.assertEqual(
+            static(["cop-dem-glo-30", "io-lulc-annual-v02"]), [False, True, True]
+        )
+        with self.assertRaises(ValueError):
+            static(["cop-dem-glo-90"])
 
     def test_split_kw(self):
         """Test global and per-collection keyword arguments"""
@@ -142,21 +178,29 @@ class TestUtils(unittest.TestCase):
             _gee_end_date("2021-06-10T12:00:00"), "2021-06-10T12:00:00.001000"
         )
 
+    @staticmethod
+    def _cube(name, times, bands):
+        """Creates a small cube, or a static cube without time if times is None"""
+        coords = dict(band=bands, y=[10.0, 0.0], x=[0.0, 10.0])
+        if times is None:
+            shape, dims = (len(bands), 2, 2), ["band", "y", "x"]
+        else:
+            coords["time"] = pd.to_datetime(times)
+            shape, dims = (len(times), len(bands), 2, 2), ["time", "band", "y", "x"]
+        da = xr.DataArray(
+            np.ones(shape),
+            dims=dims,
+            coords=coords,
+            attrs=dict(collection=name, stac="ee"),
+            name=name,
+        )
+        return da.assign_coords(
+            {"cubo:distance_from_center": (["y", "x"], np.zeros((2, 2)))}
+        )
+
     def test_merge(self):
         """Test merging cubes with duplicated and shared timestamps"""
-
-        def cube(name, times, bands):
-            times = pd.to_datetime(times)
-            da = xr.DataArray(
-                np.ones((len(times), len(bands), 2, 2)),
-                dims=["time", "band", "y", "x"],
-                coords=dict(time=times, band=bands, y=[10.0, 0.0], x=[0.0, 10.0]),
-                attrs=dict(collection=name, stac="ee"),
-                name=name,
-            )
-            return da.assign_coords(
-                {"cubo:distance_from_center": (["y", "x"], np.zeros((2, 2)))}
-            )
+        cube = self._cube
 
         a = cube("a", ["2021-06-01", "2021-06-01", "2021-06-03"], ["B1"])
         b = cube("b", ["2021-06-01", "2021-06-02"], ["B2", "B3"])
@@ -185,6 +229,32 @@ class TestUtils(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             _merge([a, cube("c", ["2021-06-01"], ["B1"])])
+
+    def test_merge_static(self):
+        """Test merging cubes with and without time"""
+        cube = self._cube
+        a = cube("a", ["2021-06-01", "2021-06-02"], ["B1"])
+        s = cube("s", None, ["elevation"])
+
+        # The static cube is repeated along time in a DataArray
+        da = _merge([s, a])
+        self.assertEqual(da.dims, ("time", "band", "y", "x"))
+        self.assertEqual(list(da.band.values), ["elevation", "B1"])
+        self.assertEqual(list(da.collection.values), ["s", "a"])
+        self.assertTrue(da.sel(band="elevation").notnull().all())
+        self.assertEqual(da.attrs["collection"], ["s", "a"])
+
+        # The static cube has no time in a Dataset
+        ds = _merge([s, a], dataset=True)
+        self.assertEqual(ds["elevation"].dims, ("y", "x"))
+        self.assertEqual(ds["B1"].dims, ("time", "y", "x"))
+        self.assertEqual(ds["elevation"].attrs["collection"], "s")
+        self.assertEqual(ds.sizes["time"], 2)
+        self.assertIn("cubo:distance_from_center", ds.coords)
+
+        # Only static cubes have no time
+        da = _merge([s, cube("t", None, ["soil"])])
+        self.assertEqual(da.dims, ("band", "y", "x"))
 
     def test_create_errors(self):
         """Test the validation of cubo.create() before requesting any data"""
@@ -307,6 +377,40 @@ class Test(unittest.TestCase):
         ds = cubo.create(dataset=True, **kw)
         self.assertEqual(list(ds.data_vars), ["B04", "B08", "vv", "vh"])
         self.assertEqual(ds["vv"].attrs["collection"], "sentinel-1-rtc")
+
+    def test_static(self):
+        """Test a static collection outside its dates, alone and merged"""
+        kw = dict(
+            lat=51.3397,
+            lon=12.3731,
+            start_date="2023-06-01",
+            end_date="2023-06-10",
+            edge_size=32,
+            resolution=10,
+        )
+
+        # The DEM is dated 2021-04-22, so the dates must be ignored
+        da = cubo.create(collection="cop-dem-glo-30", bands="data", static=True, **kw)
+        self.assertEqual(da.dims, ("band", "y", "x"))
+        self.assertTrue(da.notnull().all())
+        self.assertNotIn("time_coverage_start", da.attrs)
+
+        kw = dict(
+            collection=["sentinel-2-l2a", "cop-dem-glo-30"],
+            bands={"sentinel-2-l2a": ["B04", "B08"], "cop-dem-glo-30": "data"},
+            static="cop-dem-glo-30",
+            **kw,
+        )
+        da = cubo.create(**kw)
+        self.assertEqual(list(da.band.values), ["B04", "B08", "data"])
+        self.assertTrue(da.sel(band="data").notnull().all())
+
+        ds = cubo.create(dataset=True, **kw)
+        self.assertEqual(ds["data"].dims, ("y", "x"))
+        self.assertEqual(ds["B04"].dims, ("time", "y", "x"))
+
+        dt = cubo.create(datatree=True, **kw)
+        self.assertEqual(dt["cop-dem-glo-30"]["data"].dims, ("band", "y", "x"))
 
     def test_datatree(self):
         """Test the cubo with multiple collections as a data tree"""

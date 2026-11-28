@@ -1,6 +1,16 @@
 Changelog
 =========
 
+v2026.11.0
+----------
+
+- Added the :code:`static` argument to :code:`cubo.create()` for collections that are static in time (e.g., elevation, soil or land cover):
+    dates are ignored, all items (or images) are mosaicked with the latest on top, and the cube has no time dimension (`#22 <https://github.com/ESDS-Leipzig/cubo/issues/22>`_).
+- Added support for Google Earth Engine images (:code:`ee.Image` assets or objects), which are detected automatically and are always static (`#23 <https://github.com/ESDS-Leipzig/cubo/pull/23>`_, thanks to `@khufkens <https://github.com/khufkens>`_).
+- Static collections are repeated along the time dimension when merged into a :code:`xr.DataArray`, and have no time dimension when merged into a :code:`xr.Dataset`.
+- Fix: Only the first collection was requested when using multiple collections with :code:`bands=None`.
+- Fix: With odd edge sizes, the Google Earth Engine pixel grid was shifted half a pixel from the STAC pixel grid. The edge size is now rounded up to an even number of pixels for both.
+
 v2026.10.1
 ----------
 

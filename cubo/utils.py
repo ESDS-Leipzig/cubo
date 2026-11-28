@@ -58,8 +58,9 @@ def _central_pixel_bbox(
     # Round the coordinates
     utm_coords_round = [round(coord / resolution) * resolution for coord in utm_coords]
 
-    # Buffer size
+    # Buffer size, rounded up to whole pixels so all collections share the same pixel grid
     buffer = round(edge_size * resolution / 2)
+    buffer = np.ceil(buffer / resolution) * resolution
 
     # Create BBox coordinates according to the edge size
     E = utm_coords_round[0] + buffer
@@ -125,6 +126,7 @@ def _parse_collections(
     stac: Union[str, dict],
     bands: Optional[Union[str, List[str], dict]],
     gee: bool,
+    static: Union[bool, str, List[str]] = False,
 ) -> List[dict]:
     """Harmonizes the collections, STAC endpoints and bands to one request per collection.
 
@@ -140,11 +142,13 @@ def _parse_collections(
         collection as values.
     gee : bool
         Whether to use Google Earth Engine for all collections. This ignores the 'stac' argument.
+    static : bool | str | List[str]
+        Static collection(s), or True if all collections are static.
 
     Returns
     -------
     List[dict]
-        Requests with the collection, STAC endpoint and bands of each collection.
+        Requests with the collection, STAC endpoint, bands and whether each collection is static.
     """
     # Put the collections into a list if not a list already
     collections = collection if isinstance(collection, list) else [collection]
@@ -214,14 +218,26 @@ def _parse_collections(
             "collections as keys and the band(s) of each collection as values."
         )
     else:
-        bands = [bands]
+        bands = [bands for c in collections]
 
     # Put the bands into list if not a list already
     bands = [[b] if isinstance(b, str) else b for b in bands]
 
+    # Get whether each collection is static
+    if isinstance(static, bool):
+        static = [static for c in collections]
+    else:
+        static = static if isinstance(static, list) else [static]
+        unknown = [c for c in static if c not in collections]
+        if unknown:
+            raise ValueError(
+                f"Collections in 'static' are not in 'collection': {unknown}."
+            )
+        static = [c in static for c in collections]
+
     return [
-        dict(collection=c, stac=s, bands=b)
-        for c, s, b in zip(collections, endpoints, bands)
+        dict(collection=c, stac=s, bands=b, static=st)
+        for c, s, b, st in zip(collections, endpoints, bands, static)
     ]
 
 

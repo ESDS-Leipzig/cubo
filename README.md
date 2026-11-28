@@ -324,6 +324,28 @@ dt["sentinel-1-rtc"]["vv"]
 > [!TIP]
 > Keyword arguments (`stackstac_kw`, `gee_kw`, and search keyword arguments such as `query`) apply to all collections by default. Use collections as keys to set them per collection, e.g., `query={"sentinel-2-l2a": {"eo:cloud_cover": {"lt": 10}}}`.
 
+### Static collections
+
+Some collections do not change in time (e.g., elevation, soil or land cover). Use `static` to ignore the dates for them: all their items (or images) are mosaicked with the latest on top, and they have no `time` dimension:
+
+```python
+ds = cubo.create(
+    lat=51.3397,
+    lon=12.3731,
+    collection=["sentinel-2-l2a", "cop-dem-glo-30"],
+    bands={"sentinel-2-l2a": ["B04", "B08"], "cop-dem-glo-30": "data"},
+    start_date="2022-06-01",
+    end_date="2022-06-15",
+    edge_size=64,
+    resolution=10,
+    static="cop-dem-glo-30",
+    dataset=True,
+)
+```
+
+> [!NOTE]
+> GEE images (`ee.Image` assets, e.g., `"OpenLandMap/SOL/SOL_BULKDENS-FINEEARTH_USDA-4A1H_M/v02"`) are detected automatically and are always static. When merging into a `xr.DataArray`, static collections are repeated along the `time` dimension.
+
 ### Pixel coordinates
 
 By default, the `x` and `y` coordinates are the top-left corners of the pixels (for both STAC and GEE). Use `xy_coords="center"` to get the center of the pixels instead:

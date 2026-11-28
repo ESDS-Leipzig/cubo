@@ -34,6 +34,7 @@ def create(
     stackstac_kw: Optional[dict] = None,
     gee_kw: Optional[dict] = None,
     xy_coords: str = "topleft",
+    static: Union[bool, str, List[str]] = False,
     dataset: bool = False,
     datatree: bool = False,
     **kwargs,
@@ -51,10 +52,14 @@ def create(
         Longitude of the central pixel of the data cube.
     collection : str | List[str]
         Name of the collection(s) to use. When using Google Earth Engine, a single
-        :code:`ee.ImageCollection` object can also be used.
+        :code:`ee.ImageCollection` or :code:`ee.Image` object can also be used. Google Earth
+        Engine images (e.g., :code:`ee.Image` assets) are always static (see :code:`static`).
 
         .. versionchanged:: 2026.10.0
            Multiple collections can be requested as a list.
+
+        .. versionchanged:: 2026.11.0
+           Google Earth Engine images can be used.
 
     start_date : str
         Start date of the data cube in YYYY-MM-DD format (included).
@@ -132,6 +137,14 @@ def create(
 
         .. versionadded:: 2026.10.0
 
+    static : bool | str | List[str], default = False
+        Collection(s) that are static in time (e.g., elevation, soil or land cover). Static collections
+        ignore :code:`start_date` and :code:`end_date`, all their items (or images) intersecting the cube
+        are mosaicked (the latest on top), and they have no time dimension. If True, all collections are
+        static. Google Earth Engine images are always static.
+
+        .. versionadded:: 2026.11.0
+
     dataset : bool, default = False
         Whether to return each cube as a :code:`xr.Dataset` with one variable per band instead of a
         :code:`xr.DataArray`.
@@ -155,8 +168,10 @@ def create(
     xr.DataArray | xr.Dataset | xr.DataTree
         Data Cube. When requesting multiple collections without :code:`datatree=True`, the cubes are
         merged along the band dimension and the time dimension is the union of the timestamps of all
-        collections (with NaN where a collection has no data). Metadata coordinates of each collection
-        are dropped and a :code:`collection` coordinate is added along the band dimension.
+        collections (with NaN where a collection has no data). Static collections are repeated along
+        the time dimension when merging (with :code:`dataset=True` they have no time dimension). Metadata
+        coordinates of each collection are dropped and a :code:`collection` coordinate is added along the
+        band dimension.
 
     Examples
     --------
@@ -215,6 +230,23 @@ def create(
     ...     datatree=True,
     ... )
     <xarray.DataTree>
+
+    Create a data tree with Sentinel-2 L2A and the static Copernicus DEM from Planetary Computer:
+
+    >>> import cubo
+    >>> cubo.create(
+    ...     lat=51.3397,
+    ...     lon=12.3731,
+    ...     collection=["sentinel-2-l2a", "cop-dem-glo-30"],
+    ...     bands={"sentinel-2-l2a": ["B04", "B08"], "cop-dem-glo-30": "data"},
+    ...     start_date="2021-04-01",
+    ...     end_date="2021-04-30",
+    ...     edge_size=64,
+    ...     resolution=10,
+    ...     static="cop-dem-glo-30",
+    ...     datatree=True,
+    ... )
+    <xarray.DataTree>
     """
     if xy_coords not in ["topleft", "center"]:
         raise ValueError(
@@ -234,7 +266,7 @@ def create(
     )
 
     # Get one request per collection, and the keyword arguments of each one
-    requests = _parse_collections(collection, stac, bands, gee)
+    requests = _parse_collections(collection, stac, bands, gee, static)
     collections = [request["collection"] for request in requests]
 
     stackstac_kws = _split_kw(stackstac_kw, collections)
@@ -262,6 +294,7 @@ def create(
                 resolution,
                 start_date,
                 end_date,
+                request["static"],
                 gee_kw,
             )
             stac_endpoint = (
@@ -278,6 +311,7 @@ def create(
                 resolution,
                 start_date,
                 end_date,
+                request["static"],
                 stackstac_kw,
                 search_kw,
             )
@@ -299,9 +333,14 @@ def create(
             central_lon=lon,
             central_y=utm_coords[1],
             central_x=utm_coords[0],
-            time_coverage_start=start_date,
-            time_coverage_end=end_date,
         )
+
+        # Static cubes have no time coverage
+        if "time" in cube.dims:
+            cube.attrs.update(
+                time_coverage_start=start_date,
+                time_coverage_end=end_date,
+            )
 
         # The coordinates are pixel centers here
         cube = cube.assign_coords(
@@ -328,11 +367,9 @@ def create(
         return _to_datatree(cubes, dataset)
 
     if len(cubes) == 1:
-        cube = cubes[0]
-    else:
-        cube = _merge(cubes)
+        return _to_dataset(cubes[0]) if dataset else cubes[0]
 
-    return _to_dataset(cube) if dataset else cube
+    return _merge(cubes, dataset)
 
 
 def _stac_cube(
@@ -345,20 +382,26 @@ def _stac_cube(
     resolution: Union[float, int],
     start_date: str,
     end_date: str,
+    static: bool,
     stackstac_kw: dict,
     search_kw: dict,
 ) -> xr.DataArray:
-    """Creates a data cube from a STAC Catalogue with the coordinates at the center of the pixels."""
+    """Creates a data cube from a STAC Catalogue with the coordinates at the center of the pixels.
+
+    Static cubes ignore the dates and mosaic all items into a cube without time dimension.
+    """
     # Convert UTM Bbox to a Feature
     bbox_utm = rasterio.features.bounds(bbox_utm)
 
     # Open the Catalogue
     CATALOG = pystac_client.Client.open(stac)
 
-    # Do a search
+    # Do a search (static collections are searched without dates)
+    if not static:
+        search_kw = {"datetime": f"{start_date}/{end_date}", **search_kw}
+
     SEARCH = CATALOG.search(
         intersects=bbox_latlon,
-        datetime=f"{start_date}/{end_date}",
         collections=[collection],
         **search_kw,
     )
@@ -369,7 +412,8 @@ def _stac_cube(
     if len(items) == 0:
         raise ValueError(
             f'No items found for collection "{collection}" in "{stac}" with the requested '
-            "location, dates and search arguments."
+            "location, dates and search arguments. If the collection is static in time, "
+            "use the 'static' argument."
         )
 
     if stac == "https://planetarycomputer.microsoft.com/api/stac/v1":
@@ -385,6 +429,12 @@ def _stac_cube(
         xy_coords="center",
         **stackstac_kw,
     )
+
+    # Mosaic static items, stackstac sorts them by date so the latest is on top
+    if static:
+        cube = stackstac.mosaic(
+            cube, dim="time", nodata=stackstac_kw.get("fill_value", np.nan)
+        )
 
     # Delete attributes
     attributes = ["spec", "crs", "transform", "resolution"]
@@ -405,11 +455,13 @@ def _gee_cube(
     resolution: Union[float, int],
     start_date: str,
     end_date: str,
+    static: bool,
     gee_kw: dict,
 ) -> tuple:
     """Creates a data cube from Google Earth Engine with the coordinates at the center of the pixels.
 
-    Returns the cube and the name of the collection.
+    Images are always static. Static cubes ignore the dates and mosaic all images into a cube
+    without time dimension. Returns the cube and the name of the collection.
     """
     # Try to import ee, otherwise raise an ImportError
     try:
@@ -433,17 +485,28 @@ def _gee_cube(
     # Create the BBox geometry in GEE
     BBox = ee.Geometry.BBox(west, south, east, north)
 
-    # If the collection is string then access the Image Collection
+    # If the collection is a string then access the asset according to its type
     if isinstance(collection, str):
         name = collection
-        collection = ee.ImageCollection(collection)
+        collection = _gee_asset(collection)
     else:
         name = collection.get("system:id").getInfo()
 
-    # Do the filtering: Bounds, time, and bands (the end date is included as in STAC)
-    collection = collection.filterBounds(BBox).filterDate(
-        start_date, _gee_end_date(end_date)
-    )
+    if isinstance(collection, ee.Image):
+        static = True
+    elif static:
+        # Mosaic all images with the latest on top, the time is set to avoid warnings in xee
+        collection = (
+            collection.filterBounds(BBox)
+            .sort("system:time_start")
+            .mosaic()
+            .set("system:time_start", 0)
+        )
+    else:
+        # Do the filtering: Bounds and time (the end date is included as in STAC)
+        collection = collection.filterBounds(BBox).filterDate(
+            start_date, _gee_end_date(end_date)
+        )
 
     if bands is not None:
         collection = collection.select(bands)
@@ -470,13 +533,40 @@ def _gee_cube(
     # Rearrange to match stackstac
     cube = cube.to_array("band").transpose("time", "band", "y", "x")
 
+    # Static cubes have a single time step that is dropped
+    if static:
+        cube = cube.isel(time=0, drop=True)
+
     return cube, name
 
 
-def _merge(cubes: List[xr.DataArray]) -> xr.DataArray:
+def _gee_asset(asset_id: str) -> Any:
+    """Opens a Google Earth Engine asset as an :code:`ee.Image` or :code:`ee.ImageCollection`.
+
+    The asset type is retrieved from its metadata, which is much faster than requesting the
+    information of the whole collection.
+    """
+    import ee
+
+    asset_type = ee.data.getAsset(asset_id)["type"]
+
+    if asset_type == "IMAGE":
+        return ee.Image(asset_id)
+    if asset_type == "IMAGE_COLLECTION":
+        return ee.ImageCollection(asset_id)
+
+    raise ValueError(
+        f'Google Earth Engine asset "{asset_id}" must be an Image or an ImageCollection, got "{asset_type}".'
+    )
+
+
+def _merge(
+    cubes: List[xr.DataArray], dataset: bool = False
+) -> Union[xr.DataArray, xr.Dataset]:
     """Merges cubes from multiple collections along the band dimension.
 
-    The time dimension is the union of the timestamps of all cubes.
+    The time dimension is the union of the timestamps of all cubes. Static cubes are repeated
+    along the time dimension, or keep no time dimension if :code:`dataset=True`.
     """
     # Bands must be unique to be merged
     bands = [band for cube in cubes for band in cube.band.values]
@@ -491,6 +581,14 @@ def _merge(cubes: List[xr.DataArray]) -> xr.DataArray:
     # Metadata coordinates of each collection cannot be merged
     distance = (["y", "x"], cubes[0]["cubo:distance_from_center"].values)
 
+    # Attributes of all collections, the time coverage is taken from a cube with time
+    temporal = [cube for cube in cubes if "time" in cube.dims]
+    attrs = dict(
+        (temporal or cubes)[0].attrs,
+        collection=[c.attrs["collection"] for c in cubes],
+        stac=[c.attrs["stac"] for c in cubes],
+    )
+
     cubes = [
         cube.reset_coords(drop=True).assign_coords(
             collection=("band", [cube.name] * cube.band.shape[0])
@@ -501,11 +599,15 @@ def _merge(cubes: List[xr.DataArray]) -> xr.DataArray:
     # Timestamps can be duplicated within a collection (e.g., overlapping tiles), so the
     # k-th occurrence of a timestamp is matched with the k-th occurrence in other collections
     keys = [
-        list(
-            zip(
-                cube.time.values,
-                pd.Series(cube.time.values).groupby(cube.time.values).cumcount(),
+        (
+            list(
+                zip(
+                    cube.time.values,
+                    pd.Series(cube.time.values).groupby(cube.time.values).cumcount(),
+                )
             )
+            if "time" in cube.dims
+            else []
         )
         for cube in cubes
     ]
@@ -514,25 +616,41 @@ def _merge(cubes: List[xr.DataArray]) -> xr.DataArray:
 
     # Use the positions as a unique time index for the outer join
     cubes = [
-        cube.assign_coords(time=[positions[key] for key in cube_keys])
+        (
+            cube.assign_coords(time=[positions[key] for key in cube_keys])
+            if "time" in cube.dims
+            else cube
+        )
         for cube, cube_keys in zip(cubes, keys)
     ]
 
-    cube = xr.concat(cubes, dim="band", join="outer", combine_attrs="drop")
-    cube = cube.assign_coords(
-        {
-            "time": [key[0] for key in union],
-            "cubo:distance_from_center": distance,
-        }
-    )
+    if dataset:
+        cube = xr.merge(
+            [_to_dataset(cube) for cube in cubes],
+            join="outer",
+            combine_attrs="override",
+        )
+    else:
+        # Static cubes are repeated along the time dimension
+        if temporal:
+            cubes = [
+                (
+                    cube
+                    if "time" in cube.dims
+                    else cube.expand_dims(time=range(len(union))).transpose(
+                        "time", "band", "y", "x"
+                    )
+                )
+                for cube in cubes
+            ]
+        cube = xr.concat(cubes, dim="band", join="outer", combine_attrs="drop")
+        cube.name = None
 
-    # Attributes of all collections
-    cube.attrs = dict(
-        cubes[0].attrs,
-        collection=[c.attrs["collection"] for c in cubes],
-        stac=[c.attrs["stac"] for c in cubes],
-    )
-    cube.name = None
+    if temporal:
+        cube = cube.assign_coords(time=[key[0] for key in union])
+
+    cube = cube.assign_coords({"cubo:distance_from_center": distance})
+    cube.attrs = attrs
 
     return cube
 
